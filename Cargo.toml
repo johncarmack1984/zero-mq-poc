@@ -13,3 +13,10 @@ bincode = "1"
 crossbeam-channel = "0.5"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+
+# libzmq 4.3.4, which zmq-sys 0.12.0 builds, declares command_t 64-byte aligned but
+# stores it in malloc'd chunks, so AVX code (ubuntu-26.04's g++ default) faults on
+# them. rust-zmq's master moved zmq-sys to libzmq 4.3.5, which fixed this in
+# zeromq/libzmq#4223, but hasn't released it.
+[patch.crates-io]
+zmq-sys = { git = "https://github.com/erickt/rust-zmq", rev = "7ffd6c889d3dda30f9fee05bcceb4e9ce7d5d355" }

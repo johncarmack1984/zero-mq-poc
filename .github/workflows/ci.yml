@@ -8,12 +8,15 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Build libzmq with AVX, as ubuntu-26.04's g++ does by default, so the smoke
+  # tests keep covering that codegen whatever the runner image ships.
+  CXXFLAGS: -march=x86-64-v3
 
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install libzmq
         run: sudo apt-get update && sudo apt-get install -y libzmq3-dev
@@ -22,7 +25,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
