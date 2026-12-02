@@ -1,0 +1,108 @@
+name: diag
+
+on:
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Runner facts
+        run: |
+          set +e
+          echo "== uname"; uname -a
+          echo "== os"; grep -E '^(PRETTY_NAME|VERSION_ID)' /etc/os-release
+          echo "== nproc"; nproc
+          echo "== lscpu"; lscpu
+          echo "== cpu flags"; grep -m1 '^flags' /proc/cpuinfo
+          echo "== ulimit"; ulimit -a
+          echo "== free"; free -m
+          echo "== sysctl"
+          for k in kernel.randomize_va_space kernel.core_pattern kernel.yama.ptrace_scope vm.overcommit_memory vm.max_map_count kernel.threads-max net.ipv4.ip_local_port_range net.ipv6.conf.all.disable_ipv6 net.ipv6.conf.lo.disable_ipv6; do
+            printf '%s = ' "$k"; sysctl -n "$k"
+          done
+          echo "== lo"; ip addr show lo
+          echo "== hosts"; cat /etc/hosts
+          echo "== env"; env | grep -E '^(CC|CXX|CFLAGS|CXXFLAGS|CPPFLAGS|LDFLAGS|RUSTFLAGS|GLIBC_TUNABLES|LD_|MALLOC|CARGO|RUST)' | sort
+          echo "== apt variant"; apt-config dump | grep -i -E 'variant|architectures'
+          echo "== dpkg arch"; dpkg --print-architecture
+          echo "== packages"; dpkg-query -W -f='${Package} ${Version} ${Architecture}\n' libc6 libstdc++6 libgcc-s1 gcc-15 g++-15 cpp-15 binutils
+          echo "== apt policy"; apt-cache policy libc6 libstdc++6 g++-15
+          echo "== hwcaps"; /lib64/ld-linux-x86-64.so.2 --help | sed -n '/glibc-hwcaps/,$p'
+          echo "== compilers"; readlink -f "$(command -v cc)" "$(command -v c++)"; c++ --version | head -1
+          echo "== c++ predefined target macros"; echo | c++ -dM -E -x c++ - | grep -E '__(AVX|AVX2|AVX512F|BMI2|FMA|SSE4_2|CET|SHSTK)__'
+          echo "== c++ target"; c++ -Q --help=target | grep -E '^\s+-m(arch|tune)='
+          echo "== shadow stack"; grep -i 'x86_Thread' /proc/self/status
+
+      - name: Install libzmq and gdb
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libzmq3-dev gdb
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build tests
+        run: |
+          rustc -vV
+          CC_ENABLE_DEBUG_OUTPUT=1 cargo test --workspace --exclude zmq-poc-app --exclude zmq-poc-tui --no-run --message-format=json-render-diagnostics > build.jsonl
+          jq -r 'select(.reason=="compiler-artifact" and .target.name=="zmq_poc_smoke" and .profile.test) | .executable' build.jsonl | tee smoke-bin.txt
+          out=$(jq -r 'select(.reason=="build-script-executed" and (.package_id|contains("zmq-sys"))) | .out_dir' build.jsonl)
+          echo "zmq-sys out_dir: $out"
+          ls "$out/.."
+          grep -m1 -E '^running: .*/ctx\.cpp' "$out/../output" || grep -rm1 -E '^running: .*/ctx\.cpp' "$(dirname "$out")"
+
+      - name: Run smoke tests directly
+        run: |
+          set +e
+          BIN=$(cat smoke-bin.txt)
+          ldd "$BIN"
+          readelf -n "$BIN" | grep -i -A2 'x86 feature'
+          for i in 1 2 3; do
+            RUST_BACKTRACE=full timeout 60 "$BIN"
+            echo "[diag] plain run $i exit=$?"
+          done
+          sudo dmesg | grep -i -E 'segfault|general protection|traps:|control protection' | tail -20
+
+      - name: Core dump and backtrace
+        run: |
+          set +e
+          BIN=$(cat smoke-bin.txt)
+          sudo sysctl -w kernel.core_pattern=/tmp/core.%e.%p
+          ulimit -c unlimited
+          for i in 1 2 3 4 5; do
+            RUST_BACKTRACE=full timeout 60 "$BIN" > /dev/null 2>&1
+            rc=$?
+            echo "[diag] core run $i exit=$rc"
+            if [ "$rc" -ne 0 ]; then break; fi
+          done
+          ls -la /tmp/core.*
+          core=$(ls -t /tmp/core.* 2>/dev/null | head -1)
+          if [ -n "$core" ]; then
+            gdb -q -batch -ex 'set pagination off' -ex 'p $_siginfo' -ex 'bt full' -ex 'info registers' -ex 'x/16i $pc-40' -ex 'info threads' -ex 'thread apply all bt' "$BIN" "$core"
+          fi
+
+      - name: Live gdb
+        run: |
+          set +e
+          BIN=$(cat smoke-bin.txt)
+          timeout 120 gdb -q -batch -ex 'set pagination off' -ex 'set print thread-events off' -ex 'handle SIGPIPE nostop noprint pass' -ex run -ex 'p $_siginfo' -ex bt -ex 'x/16i $pc-40' -ex 'info registers' -ex 'thread apply all bt' --args "$BIN"
+
+      - name: Each test alone
+        run: |
+          set +e
+          BIN=$(cat smoke-bin.txt)
+          for t in pubsub_delivers_subscribed_and_filters_unsubscribed reqrep_snapshot_and_ping coalescing_reduces_ui_flushes reconnect_detects_gap_and_recovers slow_consumer_does_not_stall_publisher; do
+            for i in 1 2 3; do
+              timeout 60 "$BIN" --exact "tests::$t" > /dev/null 2>&1
+              echo "[diag] $t run $i exit=$?"
+            done
+          done
+          for i in 1 2 3; do
+            timeout 60 "$BIN" --test-threads=1 > /dev/null 2>&1
+            echo "[diag] serial run $i exit=$?"
+          done
